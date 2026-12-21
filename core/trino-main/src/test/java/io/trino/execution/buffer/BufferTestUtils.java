@@ -80,7 +80,7 @@ public final class BufferTestUtils
         for (Page p : pages) {
             builder.add(serializer.serialize(p));
         }
-        return new BufferResult(
+        return BufferResult.serializedResults(
                 bufferId,
                 token,
                 token + pages.size(),

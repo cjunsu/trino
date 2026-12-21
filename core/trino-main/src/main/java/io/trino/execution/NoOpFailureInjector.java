@@ -35,4 +35,10 @@ public class NoOpFailureInjector
     {
         throw new IllegalArgumentException("getRequestTimeout should not be called");
     }
+
+    @Override
+    public boolean canInjectFailures()
+    {
+        return false;
+    }
 }

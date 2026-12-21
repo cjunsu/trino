@@ -29,6 +29,8 @@ import io.trino.execution.buffer.SerializedPageReference.PagesReleasedListener;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.plugin.base.util.Lazy;
+import io.trino.spi.Page;
+import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -40,6 +42,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -48,9 +51,11 @@ import static io.trino.execution.buffer.BufferState.ABORTED;
 import static io.trino.execution.buffer.BufferState.FINISHED;
 import static io.trino.execution.buffer.BufferState.FLUSHING;
 import static io.trino.execution.buffer.BufferState.NO_MORE_PAGES;
+import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static io.trino.execution.buffer.SerializedPageReference.dereferencePages;
+import static io.trino.execution.buffer.SerializedPageReference.serializeRawPages;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -75,6 +80,10 @@ public class ArbitraryOutputBuffer
 
     private final OutputBufferStateMachine stateMachine;
     private final long taskInstanceId;
+    private final Optional<String> localNodeInstanceId;
+    private volatile boolean hasRemoteBuffer;
+    @Nullable
+    private volatile Supplier<PageSerializer> fallbackSerializerFactory;
 
     private final LongAdder totalPagesAdded = new LongAdder();
     private final LongAdder totalRowsAdded = new LongAdder();
@@ -86,8 +95,20 @@ public class ArbitraryOutputBuffer
             Lazy<LocalMemoryContext> memoryContextSupplier,
             Executor notificationExecutor)
     {
+        this(taskInstanceId, stateMachine, maxBufferSize, memoryContextSupplier, notificationExecutor, Optional.empty());
+    }
+
+    public ArbitraryOutputBuffer(
+            long taskInstanceId,
+            OutputBufferStateMachine stateMachine,
+            DataSize maxBufferSize,
+            Lazy<LocalMemoryContext> memoryContextSupplier,
+            Executor notificationExecutor,
+            Optional<String> localNodeInstanceId)
+    {
         this.taskInstanceId = taskInstanceId;
         this.stateMachine = requireNonNull(stateMachine, "stateMachine is null");
+        this.localNodeInstanceId = requireNonNull(localNodeInstanceId, "localNodeInstanceId is null");
         requireNonNull(maxBufferSize, "maxBufferSize is null");
         checkArgument(maxBufferSize.toBytes() > 0, "maxBufferSize must be at least 1");
         this.memoryManager = new OutputBufferMemoryManager(
@@ -176,6 +197,7 @@ public class ArbitraryOutputBuffer
         requireNonNull(newOutputBuffers, "newOutputBuffers is null");
         checkArgument(newOutputBuffers instanceof PipelinedOutputBuffers, "newOutputBuffers is expected to be an instance of PipelinedOutputBuffers");
 
+        boolean remoteAdded = false;
         synchronized (this) {
             // ignore buffers added after query finishes, which can happen when a query is canceled
             // also ignore old versions, which is normal
@@ -190,7 +212,11 @@ public class ArbitraryOutputBuffer
 
             // add the new buffers
             for (OutputBufferId outputBufferId : outputBuffers.getBuffers().keySet()) {
-                getBuffer(outputBufferId);
+                boolean local = isLocalBuffer(outputBufferId, outputBuffers);
+                getBuffer(outputBufferId, local);
+                if (!local) {
+                    remoteAdded = true;
+                }
             }
             // Reset resume from position
             nextClientBufferIndex.set(0);
@@ -199,6 +225,10 @@ public class ArbitraryOutputBuffer
             if (outputBuffers.isNoMoreBufferIds()) {
                 stateMachine.noMoreBuffers();
             }
+        }
+
+        if (remoteAdded) {
+            masterBuffer.enableRemoteAndConvertRawPages(fallbackSerializerFactory, memoryManager);
         }
 
         if (!stateMachine.getState().canAddBuffers()) {
@@ -249,12 +279,17 @@ public class ArbitraryOutputBuffer
         masterBuffer.addPages(serializedPageReferences);
 
         // process any pending reads from the client buffers
+        processPendingReads();
+    }
+
+    private void processPendingReads()
+    {
         List<ClientBuffer> buffers = safeGetBuffersSnapshot();
         if (buffers.isEmpty()) {
             return;
         }
         // handle potential for racy update of next index and client buffers present
-        int index = nextClientBufferIndex.get() % buffers.size();
+        int index = Math.floorMod(nextClientBufferIndex.get(), buffers.size());
         for (int i = 0; i < buffers.size(); i++) {
             buffers.get(index).loadPagesIfNecessary(masterBuffer);
             index = (index + 1) % buffers.size();
@@ -274,13 +309,58 @@ public class ArbitraryOutputBuffer
     }
 
     @Override
+    public void enqueuePage(Page page, Supplier<PageSerializer> serializerSupplier, Supplier<PageSerializer> fallbackSerializerFactory)
+    {
+        checkState(!Thread.holdsLock(this), "Cannot enqueue pages while holding a lock on this");
+        requireNonNull(page, "page is null");
+        requireNonNull(serializerSupplier, "serializerSupplier is null");
+        requireNonNull(fallbackSerializerFactory, "fallbackSerializerFactory is null");
+
+        if (!stateMachine.getState().canAddPages()) {
+            return;
+        }
+
+        // Skip serialization while no remote consumer exists (including before any consumer attaches).
+        // If a remote consumer attaches later, masterBuffer converts buffered raw pages on demand.
+        if (localNodeInstanceId.isPresent() && !hasRemoteBuffer) {
+            this.fallbackSerializerFactory = fallbackSerializerFactory;
+            SerializedPageReference reference = SerializedPageReference.forPage(page, 1);
+            if (masterBuffer.tryAddRawPage(reference, memoryManager)) {
+                totalRowsAdded.add(reference.getPositionCount());
+                totalPagesAdded.add(1);
+                processPendingReads();
+                return;
+            }
+        }
+
+        splitAndSerializePage(page, serializerSupplier.get(), serializedPage -> enqueue(ImmutableList.of(serializedPage)));
+    }
+
+    @Override
+    public void enqueuePage(int partition, Page page, Supplier<PageSerializer> serializerSupplier, Supplier<PageSerializer> fallbackSerializerFactory)
+    {
+        checkState(partition == 0, "Expected partition number to be zero");
+        enqueuePage(page, serializerSupplier, fallbackSerializerFactory);
+    }
+
+    @Override
     public ListenableFuture<BufferResult> get(OutputBufferId bufferId, long startingSequenceId, DataSize maxSize)
+    {
+        return get(bufferId, startingSequenceId, maxSize, false);
+    }
+
+    @Override
+    public ListenableFuture<BufferResult> get(OutputBufferId bufferId, long startingSequenceId, DataSize maxSize, boolean local)
     {
         checkState(!Thread.holdsLock(this), "Cannot get pages while holding a lock on this");
         requireNonNull(bufferId, "bufferId is null");
         checkArgument(maxSize.toBytes() > 0, "maxSize must be at least 1 byte");
 
-        return getBuffer(bufferId).getPages(startingSequenceId, maxSize, Optional.of(masterBuffer));
+        ClientBuffer buffer = getBuffer(bufferId, local);
+        if (!buffer.isLocal()) {
+            masterBuffer.enableRemoteAndConvertRawPages(fallbackSerializerFactory, memoryManager);
+        }
+        return buffer.getPages(startingSequenceId, maxSize, Optional.of(masterBuffer), local);
     }
 
     @Override
@@ -298,7 +378,17 @@ public class ArbitraryOutputBuffer
         checkState(!Thread.holdsLock(this), "Cannot destroy while holding a lock on this");
         requireNonNull(bufferId, "bufferId is null");
 
-        getBuffer(bufferId).destroy();
+        ClientBuffer buffer;
+        synchronized (this) {
+            buffer = buffers.get(bufferId);
+            if (buffer == null) {
+                BufferState state = stateMachine.getState();
+                checkState(state == ABORTED || state.canAddBuffers() || !outputBuffers.isNoMoreBufferIds(), "No more buffers already set");
+                buffer = new ClientBuffer(taskInstanceId, bufferId, onPagesReleased);
+                buffers.put(bufferId, buffer);
+            }
+        }
+        buffer.destroy();
 
         checkFlushComplete();
     }
@@ -345,7 +435,7 @@ public class ArbitraryOutputBuffer
         if (stateMachine.abort()) {
             memoryManager.setNoBlockOnFull();
             forceFreeMemory();
-            // DO NOT destroy buffers or set no more pages.  The coordinator manages the teardown of failed queries.
+            safeGetBuffersSnapshot().forEach(ClientBuffer::abortPendingRead);
         }
     }
 
@@ -367,10 +457,23 @@ public class ArbitraryOutputBuffer
         memoryManager.close();
     }
 
+    private boolean isLocalBuffer(OutputBufferId bufferId, PipelinedOutputBuffers outputBuffers)
+    {
+        return localNodeInstanceId.isPresent() && localNodeInstanceId.get().equals(outputBuffers.getConsumerNodeInstanceIds().get(bufferId));
+    }
+
     private synchronized ClientBuffer getBuffer(OutputBufferId id)
+    {
+        return getBuffer(id, false);
+    }
+
+    private synchronized ClientBuffer getBuffer(OutputBufferId id, boolean forceLocal)
     {
         ClientBuffer buffer = buffers.get(id);
         if (buffer != null) {
+            if (forceLocal) {
+                buffer.markLocal();
+            }
             return buffer;
         }
 
@@ -383,10 +486,17 @@ public class ArbitraryOutputBuffer
 
         // NOTE: buffers are allowed to be created before they are explicitly declared by setOutputBuffers
         // When no-more-buffers is set, we verify that all created buffers have been declared
+        boolean local = forceLocal || isLocalBuffer(id, outputBuffers);
+        if (!local) {
+            hasRemoteBuffer = true;
+        }
         buffer = new ClientBuffer(taskInstanceId, id, onPagesReleased);
+        if (local) {
+            buffer.markLocal();
+        }
 
-        // buffer may have finished immediately before calling this method
-        if (stateMachine.getState() == FINISHED) {
+        if (state == FINISHED) {
+            // buffer may have finished immediately before calling this method
             buffer.destroy();
         }
 
@@ -431,7 +541,9 @@ public class ArbitraryOutputBuffer
         private final LinkedList<SerializedPageReference> masterBuffer = new LinkedList<>();
 
         @GuardedBy("this")
-        private boolean noMorePages;
+        private boolean remoteConsumerAttached;
+
+        private volatile boolean noMorePages;
 
         private final AtomicInteger bufferedPages = new AtomicInteger();
 
@@ -446,15 +558,59 @@ public class ArbitraryOutputBuffer
             bufferedPages.set(masterBuffer.size());
         }
 
-        public synchronized boolean isEmpty()
+        public synchronized boolean tryAddRawPage(SerializedPageReference pageReference, OutputBufferMemoryManager memoryManager)
         {
-            return masterBuffer.isEmpty();
+            if (remoteConsumerAttached) {
+                return false;
+            }
+            memoryManager.updateMemoryUsage(pageReference.getRetainedSizeInBytes());
+            masterBuffer.add(pageReference);
+            bufferedPages.set(masterBuffer.size());
+            return true;
+        }
+
+        public void enableRemoteAndConvertRawPages(@Nullable Supplier<PageSerializer> fallbackSerializerFactory, OutputBufferMemoryManager memoryManager)
+        {
+            checkState(!Thread.holdsLock(this), "Cannot convert master buffer while holding a lock on this");
+            List<SerializedPageReference> replacedRawPages = ImmutableList.of();
+            synchronized (this) {
+                if (remoteConsumerAttached) {
+                    return;
+                }
+                remoteConsumerAttached = true;
+
+                if (!masterBuffer.stream().allMatch(SerializedPageReference::isSerialized)) {
+                    List<SerializedPageReference> replaced = new ArrayList<>();
+                    List<SerializedPageReference> converted = new ArrayList<>(masterBuffer.size());
+                    long addedBytes = serializeRawPages(masterBuffer, fallbackSerializerFactory, replaced, converted);
+                    memoryManager.updateMemoryUsage(addedBytes);
+                    masterBuffer.clear();
+                    masterBuffer.addAll(converted);
+                    bufferedPages.set(masterBuffer.size());
+                    replacedRawPages = replaced;
+                }
+            }
+            if (!replacedRawPages.isEmpty()) {
+                dereferencePages(replacedRawPages, onPagesReleased);
+            }
+        }
+
+        public boolean isEmpty()
+        {
+            return bufferedPages.get() == 0;
         }
 
         @Override
-        public synchronized boolean mayHaveMorePages()
+        public boolean hasBufferedPages()
         {
-            return !noMorePages || !masterBuffer.isEmpty();
+            return bufferedPages.get() > 0;
+        }
+
+        @Override
+        public boolean mayHaveMorePages()
+        {
+            // Read noMorePages before bufferedPages: once noMorePages is true no new pages can be added
+            return !noMorePages || bufferedPages.get() > 0;
         }
 
         public synchronized void setNoMorePages()

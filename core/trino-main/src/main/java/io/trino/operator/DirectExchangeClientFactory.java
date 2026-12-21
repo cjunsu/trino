@@ -13,7 +13,9 @@
  */
 package io.trino.operator;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
+import com.google.inject.Provider;
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.HttpClientConfig;
@@ -25,6 +27,9 @@ import io.trino.FeaturesConfig;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.exchange.ExchangeMetricsCollector;
+import io.trino.execution.FailureInjector;
+import io.trino.execution.NoOpFailureInjector;
+import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TaskFailureListener;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.QueryId;
@@ -61,8 +66,41 @@ public class DirectExchangeClientFactory
     private final ExecutorService pageBufferClientCallbackExecutor;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
     private final Optional<ExchangeMetricsCollector> exchangeMetricsCollector;
+    private final Optional<Provider<SqlTaskManager>> localTaskManagerProvider;
+    private final FailureInjector failureInjector;
 
     @Inject
+    public DirectExchangeClientFactory(
+            NodeInfo nodeInfo,
+            FeaturesConfig featuresConfig,
+            DirectExchangeClientConfig config,
+            @ForExchange HttpClient httpClient,
+            @ForExchange HttpClientConfig httpClientConfig,
+            @ForExchange ScheduledExecutorService scheduler,
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            Optional<ExchangeMetricsCollector> exchangeMetricsCollector,
+            Provider<SqlTaskManager> localTaskManagerProvider,
+            FailureInjector failureInjector)
+    {
+        this(nodeInfo,
+                featuresConfig.getExchangeDataIntegrityVerification(),
+                config.getMaxBufferSize(),
+                config.getDeduplicationBufferSize(),
+                config.getMaxResponseSize(),
+                httpClientConfig.getMaxResponseContentLength(),
+                config.getConcurrentRequestMultiplier(),
+                config.getMaxErrorDuration(),
+                config.isAcknowledgePages(),
+                config.getPageBufferClientMaxCallbackThreads(),
+                httpClient,
+                scheduler,
+                exchangeManagerRegistry,
+                exchangeMetricsCollector,
+                Optional.of(requireNonNull(localTaskManagerProvider, "localTaskManagerProvider is null")),
+                failureInjector);
+    }
+
+    @VisibleForTesting
     public DirectExchangeClientFactory(
             NodeInfo nodeInfo,
             FeaturesConfig featuresConfig,
@@ -86,10 +124,12 @@ public class DirectExchangeClientFactory
                 httpClient,
                 scheduler,
                 exchangeManagerRegistry,
-                exchangeMetricsCollector);
+                exchangeMetricsCollector,
+                Optional.empty(),
+                new NoOpFailureInjector());
     }
 
-    public DirectExchangeClientFactory(
+    private DirectExchangeClientFactory(
             NodeInfo nodeInfo,
             DataIntegrityVerification dataIntegrityVerification,
             DataSize maxBufferedBytes,
@@ -103,7 +143,9 @@ public class DirectExchangeClientFactory
             HttpClient httpClient,
             ScheduledExecutorService scheduler,
             ExchangeManagerRegistry exchangeManagerRegistry,
-            Optional<ExchangeMetricsCollector> exchangeMetricsCollector)
+            Optional<ExchangeMetricsCollector> exchangeMetricsCollector,
+            Optional<Provider<SqlTaskManager>> localTaskManagerProvider,
+            FailureInjector failureInjector)
     {
         this.nodeInfo = requireNonNull(nodeInfo, "nodeInfo is null");
         this.dataIntegrityVerification = requireNonNull(dataIntegrityVerification, "dataIntegrityVerification is null");
@@ -131,6 +173,8 @@ public class DirectExchangeClientFactory
         checkArgument(concurrentRequestMultiplier > 0, "concurrentRequestMultiplier must be at least 1: %s", concurrentRequestMultiplier);
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
         this.exchangeMetricsCollector = requireNonNull(exchangeMetricsCollector, "exchangeMetricsCollector is null");
+        this.localTaskManagerProvider = requireNonNull(localTaskManagerProvider, "localTaskManagerProvider is null");
+        this.failureInjector = requireNonNull(failureInjector, "failureInjector is null");
     }
 
     @PreDestroy
@@ -170,6 +214,10 @@ public class DirectExchangeClientFactory
             case NONE -> new StreamingDirectExchangeBuffer(scheduler, maxBufferedBytes);
         };
 
+        boolean enableLocalBypass = retryPolicy == RetryPolicy.NONE && localTaskManagerProvider.isPresent() && !failureInjector.canInjectFailures();
+        Optional<String> localNodeInstanceId = enableLocalBypass ? Optional.of(nodeInfo.getInstanceId()) : Optional.empty();
+        Optional<SqlTaskManager> localTaskManager = enableLocalBypass ? Optional.of(localTaskManagerProvider.get().get()) : Optional.empty();
+
         return new DirectExchangeClient(
                 nodeInfo.getExternalAddress(),
                 dataIntegrityVerification,
@@ -183,6 +231,8 @@ public class DirectExchangeClientFactory
                 scheduler,
                 memoryContext,
                 pageBufferClientCallbackExecutor,
-                taskFailureListener);
+                taskFailureListener,
+                localNodeInstanceId,
+                localTaskManager);
     }
 }

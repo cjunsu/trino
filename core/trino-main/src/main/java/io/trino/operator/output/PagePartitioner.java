@@ -44,7 +44,7 @@ import java.util.OptionalInt;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
-import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
+import static io.trino.execution.buffer.ExchangedPage.copyPageShell;
 import static io.trino.operator.output.PositionsAppenderPageBuilder.isFullPage;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static java.lang.Math.clamp;
@@ -61,7 +61,10 @@ public class PagePartitioner
     private final LocalMemoryContext memoryContext;
     @Nullable
     private final Block[] partitionConstantBlocks; // when null, no constants are present. Only non-null elements are constants
-    private final PageSerializer serializer;
+    private final PagesSerdeFactory serdeFactory;
+    private final Optional<Slice> exchangeEncryptionKey;
+    @Nullable
+    private PageSerializer serializer;
     private final List<Type> sourceTypes;
     private final PositionsAppenderFactory positionsAppenderFactory;
     private final int maxPageSizeInBytes;
@@ -107,7 +110,8 @@ public class PagePartitioner
         this.replicatesAnyRow = replicatesAnyRow;
         this.nullChannel = nullChannel.orElse(-1);
         this.outputBuffer = requireNonNull(outputBuffer, "outputBuffer is null");
-        this.serializer = serdeFactory.createSerializer(exchangeEncryptionKey.map(Ciphers::deserializeAesEncryptionKey));
+        this.serdeFactory = requireNonNull(serdeFactory, "serdeFactory is null");
+        this.exchangeEncryptionKey = requireNonNull(exchangeEncryptionKey, "exchangeEncryptionKey is null");
         this.partitionProcessRleAndDictionaryBlocks = partitionProcessRleAndDictionaryBlocks;
 
         //  Ensure partition channels align with constant arguments provided
@@ -238,7 +242,7 @@ public class PagePartitioner
         outputSizeInBytes = adjustFlushedOutputSizeWithEagerlyReportedBytes(outputSizeInBytes);
         bufferedSizeInBytes = adjustEagerlyReportedBytesWithBufferedBytesOnRelease(bufferedSizeInBytes);
         operatorContext.recordOutput(outputSizeInBytes + bufferedSizeInBytes, 0 /* no new positions */);
-        return serializer.getAndResetMetrics();
+        return serializer == null ? Metrics.EMPTY : serializer.getAndResetMetrics();
     }
 
     /**
@@ -384,7 +388,9 @@ public class PagePartitioner
         boolean fullPage = isFullPage(page, maxPageSizeInBytes);
         long outputSizeInBytes = 0;
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
-            outputSizeInBytes += appendOrEnqueuePage(page, partition, fullPage);
+            // Give each partition its own Page shell so concurrent Page.compact() in downstream consumers cannot race on Page.blocks[]
+            Page partitionPage = fullPage && partition < positionsAppenders.length - 1 ? copyPageShell(page) : page;
+            outputSizeInBytes += appendOrEnqueuePage(partitionPage, partition, fullPage);
         }
         return outputSizeInBytes;
     }
@@ -418,8 +424,9 @@ public class PagePartitioner
     {
         if (fullPage) {
             long outputSizeInBytes = flushPartition(partition);
+            long pageSizeInBytes = page.getSizeInBytes();
             enqueuePage(page, partition);
-            return outputSizeInBytes + page.getSizeInBytes();
+            return outputSizeInBytes + pageSizeInBytes;
         }
         getOrCreatePageBuilder(partition).appendToOutputPartition(page);
         return 0;
@@ -432,8 +439,9 @@ public class PagePartitioner
             return 0;
         }
         Page pagePartition = partitionPageBuilder.build();
+        long pageSizeInBytes = pagePartition.getSizeInBytes();
         enqueuePage(pagePartition, partition);
-        return adjustFlushedOutputSizeWithEagerlyReportedBytes(pagePartition.getSizeInBytes());
+        return adjustFlushedOutputSizeWithEagerlyReportedBytes(pageSizeInBytes);
     }
 
     private static boolean allEqual(int[] values)
@@ -576,9 +584,22 @@ public class PagePartitioner
         return outputSizeInBytes;
     }
 
+    private PageSerializer getOrCreateSerializer()
+    {
+        if (serializer == null) {
+            serializer = createSerializer();
+        }
+        return serializer;
+    }
+
+    private PageSerializer createSerializer()
+    {
+        return serdeFactory.createSerializer(exchangeEncryptionKey.map(Ciphers::deserializeAesEncryptionKey));
+    }
+
     private void enqueuePage(Page pagePartition, int partition)
     {
-        splitAndSerializePage(pagePartition, serializer, serializedPage -> outputBuffer.enqueue(partition, ImmutableList.of(serializedPage)));
+        outputBuffer.enqueuePage(partition, pagePartition, this::getOrCreateSerializer, this::createSerializer);
     }
 
     private void updateMemoryUsage()
@@ -589,12 +610,14 @@ public class PagePartitioner
                 retainedSizeInBytes += pageBuilder.getRetainedSizeInBytes();
             }
         }
-        retainedSizeInBytes += serializer.getRetainedSizeInBytes();
+        if (serializer != null) {
+            retainedSizeInBytes += serializer.getRetainedSizeInBytes();
+        }
         memoryContext.setBytes(retainedSizeInBytes);
     }
 
     public Metrics getMetrics()
     {
-        return serializer.getMetrics();
+        return serializer == null ? Metrics.EMPTY : serializer.getMetrics();
     }
 }

@@ -48,6 +48,11 @@ public interface FailureInjector
 
     Duration getRequestTimeout();
 
+    default boolean canInjectFailures()
+    {
+        return true;
+    }
+
     enum InjectedFailureType
     {
         TASK_MANAGEMENT_REQUEST_FAILURE,

@@ -31,6 +31,7 @@ import io.trino.split.RemoteSplit;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.util.Ciphers;
+import jakarta.annotation.Nullable;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -39,6 +40,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -109,7 +111,7 @@ public class MergeOperator
                     operatorContext,
                     sourceId,
                     directExchangeClientSupplier,
-                    serdeFactory.createDeserializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey)),
+                    () -> serdeFactory.createDeserializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey)),
                     orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrder),
                     outputChannels,
                     outputTypes,
@@ -126,7 +128,7 @@ public class MergeOperator
     private final OperatorContext operatorContext;
     private final PlanNodeId sourceId;
     private final DirectExchangeClientSupplier directExchangeClientSupplier;
-    private final PageDeserializer deserializer;
+    private final Supplier<PageDeserializer> deserializerSupplier;
     private final PageWithPositionComparator comparator;
     private final List<Integer> outputChannels;
     private final List<Type> outputTypes;
@@ -138,6 +140,8 @@ public class MergeOperator
     private final Closer closer = Closer.create();
     private final LocalMemoryContext memoryContext;
 
+    @Nullable
+    private PageDeserializer deserializer;
     private WorkProcessor<Page> mergedPages;
     private boolean closed;
 
@@ -145,7 +149,7 @@ public class MergeOperator
             OperatorContext operatorContext,
             PlanNodeId sourceId,
             DirectExchangeClientSupplier directExchangeClientSupplier,
-            PageDeserializer deserializer,
+            Supplier<PageDeserializer> deserializerSupplier,
             PageWithPositionComparator comparator,
             List<Integer> outputChannels,
             List<Type> outputTypes,
@@ -154,14 +158,13 @@ public class MergeOperator
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.sourceId = requireNonNull(sourceId, "sourceId is null");
         this.directExchangeClientSupplier = requireNonNull(directExchangeClientSupplier, "directExchangeClientSupplier is null");
-        this.deserializer = requireNonNull(deserializer, "deserializer is null");
+        this.deserializerSupplier = requireNonNull(deserializerSupplier, "deserializerSupplier is null");
         this.comparator = requireNonNull(comparator, "comparator is null");
         this.outputChannels = requireNonNull(outputChannels, "outputChannels is null");
         this.outputTypes = requireNonNull(outputTypes, "outputTypes is null");
         this.limit = requireNonNull(limit, "limit is null");
 
         memoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
-        memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
         closer.register(memoryContext::close);
     }
 
@@ -193,12 +196,31 @@ public class MergeOperator
         client.addLocation(exchangeInput.getTaskId(), URI.create(exchangeInput.getLocation()), exchangeInput.getNodeInstanceId());
         client.noMoreLocations();
         pageProducers.add(client.pages()
-                .map(serializedPage -> {
-                    Page page = deserializer.deserialize(serializedPage);
-                    memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
-                    operatorContext.recordNetworkInput(serializedPage.length(), page.getPositionCount());
+                .map(exchangedPage -> {
+                    Page page;
+                    long networkBytes;
+                    if (exchangedPage.isSerialized()) {
+                        Slice serializedPage = exchangedPage.getSerializedPage();
+                        PageDeserializer pageDeserializer = getOrCreateDeserializer();
+                        page = pageDeserializer.deserialize(serializedPage);
+                        memoryContext.setBytes(pageDeserializer.getRetainedSizeInBytes());
+                        networkBytes = serializedPage.length();
+                    }
+                    else {
+                        page = exchangedPage.getPage();
+                        networkBytes = 0;
+                    }
+                    operatorContext.recordNetworkInput(networkBytes, page.getPositionCount());
                     return page;
                 }));
+    }
+
+    private PageDeserializer getOrCreateDeserializer()
+    {
+        if (deserializer == null) {
+            deserializer = deserializerSupplier.get();
+        }
+        return deserializer;
     }
 
     @Override

@@ -506,6 +506,7 @@ public class TestSqlTask
                 taskId,
                 location,
                 "fake",
+                Optional.empty(),
                 queryContext,
                 noopTracer(),
                 sqlTaskExecutionFactory,

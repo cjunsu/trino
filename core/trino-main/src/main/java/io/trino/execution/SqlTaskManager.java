@@ -160,7 +160,8 @@ public class SqlTaskManager
             NodeSpillConfig nodeSpillConfig,
             GcMonitor gcMonitor,
             Tracer tracer,
-            ExchangeManagerRegistry exchangeManagerRegistry)
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            FailureInjector failureInjector)
     {
         this(versionEmbedder,
                 connectorServicesProvider,
@@ -178,6 +179,7 @@ public class SqlTaskManager
                 gcMonitor,
                 tracer,
                 exchangeManagerRegistry,
+                failureInjector,
                 STUCK_SPLIT_STACK_TRACE_PREDICATE);
     }
 
@@ -199,12 +201,17 @@ public class SqlTaskManager
             GcMonitor gcMonitor,
             Tracer tracer,
             ExchangeManagerRegistry exchangeManagerRegistry,
+            FailureInjector failureInjector,
             Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate)
     {
         this.connectorServicesProvider = requireNonNull(connectorServicesProvider, "connectorServicesProvider is null");
         requireNonNull(languageFunctionProvider, "languageFunctionProvider is null");
 
         requireNonNull(nodeInfo, "nodeInfo is null");
+        requireNonNull(failureInjector, "failureInjector is null");
+        Optional<String> localNodeInstanceId = failureInjector.canInjectFailures()
+                ? Optional.empty()
+                : Optional.of(nodeInfo.getInstanceId());
         infoCacheTime = config.getInfoMaxAge();
         clientTimeout = config.getClientTimeout();
 
@@ -236,6 +243,7 @@ public class SqlTaskManager
                             taskId,
                             locationFactory.createLocalTaskLocation(taskId),
                             nodeInfo.getNodeId(),
+                            localNodeInstanceId,
                             queryContexts.getUnchecked(taskId.queryId()),
                             tracer,
                             sqlTaskExecutionFactory,
@@ -577,13 +585,18 @@ public class SqlTaskManager
      */
     public SqlTaskWithResults getTaskResults(TaskId taskId, PipelinedOutputBuffers.OutputBufferId bufferId, long startingSequenceId, DataSize maxSize)
     {
+        return getTaskResults(taskId, bufferId, startingSequenceId, maxSize, false);
+    }
+
+    public SqlTaskWithResults getTaskResults(TaskId taskId, PipelinedOutputBuffers.OutputBufferId bufferId, long startingSequenceId, DataSize maxSize, boolean local)
+    {
         requireNonNull(taskId, "taskId is null");
         requireNonNull(bufferId, "bufferId is null");
         checkArgument(startingSequenceId >= 0, "startingSequenceId is negative");
         requireNonNull(maxSize, "maxSize is null");
 
         SqlTask task = tasks.getUnchecked(taskId);
-        return new SqlTaskWithResults(task, task.getTaskResults(bufferId, startingSequenceId, maxSize));
+        return new SqlTaskWithResults(task, task.getTaskResults(bufferId, startingSequenceId, maxSize, local));
     }
 
     /**

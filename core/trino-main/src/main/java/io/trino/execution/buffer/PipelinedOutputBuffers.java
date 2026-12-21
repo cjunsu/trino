@@ -19,11 +19,13 @@ import com.fasterxml.jackson.annotation.JsonValue;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.sql.planner.PartitioningHandle;
+import jakarta.annotation.Nullable;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -47,10 +49,12 @@ public class PipelinedOutputBuffers
     private final boolean noMoreBufferIds;
     // buffers whose consumer stopped reading before it learned about all producer tasks; they can only be added
     private final Set<OutputBufferId> abandonedBufferIds;
+    // optional node instance id of the consumer task for each buffer, used to enable zero-serde local exchange
+    private final Map<OutputBufferId, String> consumerNodeInstanceIds;
 
     public static PipelinedOutputBuffers createInitial(BufferType type)
     {
-        return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of());
+        return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of(), ImmutableMap.of());
     }
 
     public static PipelinedOutputBuffers createInitial(PartitioningHandle partitioningHandle)
@@ -65,7 +69,17 @@ public class PipelinedOutputBuffers
         else {
             type = PARTITIONED;
         }
-        return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of());
+        return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of(), ImmutableMap.of());
+    }
+
+    public PipelinedOutputBuffers(
+            long version,
+            BufferType type,
+            Map<OutputBufferId, Integer> buffers,
+            boolean noMoreBufferIds,
+            Set<OutputBufferId> abandonedBufferIds)
+    {
+        this(version, type, buffers, noMoreBufferIds, abandonedBufferIds, ImmutableMap.of());
     }
 
     // Visible only for Jackson... Use the "with" methods instead
@@ -75,13 +89,16 @@ public class PipelinedOutputBuffers
             @JsonProperty("type") BufferType type,
             @JsonProperty("buffers") Map<OutputBufferId, Integer> buffers,
             @JsonProperty("noMoreBufferIds") boolean noMoreBufferIds,
-            @JsonProperty("abandonedBufferIds") Set<OutputBufferId> abandonedBufferIds)
+            @JsonProperty("abandonedBufferIds") Set<OutputBufferId> abandonedBufferIds,
+            @JsonProperty("consumerNodeInstanceIds") @Nullable Map<OutputBufferId, String> consumerNodeInstanceIds)
     {
         super(version);
         this.type = requireNonNull(type, "type is null");
         this.buffers = ImmutableMap.copyOf(requireNonNull(buffers, "buffers is null"));
         this.noMoreBufferIds = noMoreBufferIds;
         this.abandonedBufferIds = ImmutableSet.copyOf(requireNonNull(abandonedBufferIds, "abandonedBufferIds is null"));
+        this.consumerNodeInstanceIds = consumerNodeInstanceIds == null ? ImmutableMap.of() : ImmutableMap.copyOf(consumerNodeInstanceIds);
+        checkArgument(this.buffers.keySet().containsAll(this.consumerNodeInstanceIds.keySet()), "consumerNodeInstanceIds contains unknown buffer ids");
     }
 
     @JsonProperty
@@ -108,6 +125,12 @@ public class PipelinedOutputBuffers
         return abandonedBufferIds;
     }
 
+    @JsonProperty
+    public Map<OutputBufferId, String> getConsumerNodeInstanceIds()
+    {
+        return consumerNodeInstanceIds;
+    }
+
     @Override
     public void checkValidTransition(OutputBuffers outputBuffers)
     {
@@ -130,7 +153,9 @@ public class PipelinedOutputBuffers
         if (noMoreBufferIds) {
             // only buffers can be abandoned after no more buffers is set
             checkArgument(
-                    newOutputBuffers.isNoMoreBufferIds() && buffers.equals(newOutputBuffers.getBuffers()),
+                    newOutputBuffers.isNoMoreBufferIds() &&
+                            buffers.equals(newOutputBuffers.getBuffers()) &&
+                            consumerNodeInstanceIds.equals(newOutputBuffers.getConsumerNodeInstanceIds()),
                     "Expected buffer to not change after no more buffers is set");
             return;
         }
@@ -141,11 +166,22 @@ public class PipelinedOutputBuffers
                 throw new IllegalArgumentException("newOutputBuffers has changed the assignment for task " + entry.getKey());
             }
         }
+        for (Entry<OutputBufferId, String> entry : consumerNodeInstanceIds.entrySet()) {
+            if (!entry.getValue().equals(newOutputBuffers.getConsumerNodeInstanceIds().get(entry.getKey()))) {
+                throw new IllegalArgumentException("newOutputBuffers has changed consumer node instance id for task " + entry.getKey());
+            }
+        }
     }
 
     public PipelinedOutputBuffers withBuffer(OutputBufferId bufferId, int partition)
     {
+        return withBuffer(bufferId, partition, Optional.empty());
+    }
+
+    public PipelinedOutputBuffers withBuffer(OutputBufferId bufferId, int partition, Optional<String> consumerNodeInstanceId)
+    {
         requireNonNull(bufferId, "bufferId is null");
+        requireNonNull(consumerNodeInstanceId, "consumerNodeInstanceId is null");
 
         if (buffers.containsKey(bufferId)) {
             checkHasBuffer(bufferId, partition);
@@ -155,6 +191,10 @@ public class PipelinedOutputBuffers
         // verify no new buffers is not set
         checkState(!noMoreBufferIds, "No more buffer ids already set");
 
+        ImmutableMap.Builder<OutputBufferId, String> newConsumerNodeInstanceIds = ImmutableMap.<OutputBufferId, String>builder()
+                .putAll(consumerNodeInstanceIds);
+        consumerNodeInstanceId.ifPresent(instanceId -> newConsumerNodeInstanceIds.put(bufferId, instanceId));
+
         return new PipelinedOutputBuffers(
                 getVersion() + 1,
                 type,
@@ -163,12 +203,19 @@ public class PipelinedOutputBuffers
                         .put(bufferId, partition)
                         .buildOrThrow(),
                 false,
-                abandonedBufferIds);
+                abandonedBufferIds,
+                newConsumerNodeInstanceIds.buildOrThrow());
     }
 
     public PipelinedOutputBuffers withBuffers(Map<OutputBufferId, Integer> buffers)
     {
+        return withBuffers(buffers, ImmutableMap.of());
+    }
+
+    public PipelinedOutputBuffers withBuffers(Map<OutputBufferId, Integer> buffers, Map<OutputBufferId, String> consumerNodeInstanceIds)
+    {
         requireNonNull(buffers, "buffers is null");
+        requireNonNull(consumerNodeInstanceIds, "consumerNodeInstanceIds is null");
 
         Map<OutputBufferId, Integer> newBuffers = new HashMap<>();
         for (Entry<OutputBufferId, Integer> entry : buffers.entrySet()) {
@@ -195,7 +242,14 @@ public class PipelinedOutputBuffers
         // add the existing buffers
         newBuffers.putAll(this.buffers);
 
-        return new PipelinedOutputBuffers(getVersion() + 1, type, newBuffers, false, abandonedBufferIds);
+        Map<OutputBufferId, String> newConsumerNodeInstanceIds = new HashMap<>(this.consumerNodeInstanceIds);
+        for (Entry<OutputBufferId, String> entry : consumerNodeInstanceIds.entrySet()) {
+            if (!this.buffers.containsKey(entry.getKey())) {
+                newConsumerNodeInstanceIds.put(entry.getKey(), entry.getValue());
+            }
+        }
+
+        return new PipelinedOutputBuffers(getVersion() + 1, type, newBuffers, false, abandonedBufferIds, newConsumerNodeInstanceIds);
     }
 
     public PipelinedOutputBuffers withNoMoreBufferIds()
@@ -204,7 +258,7 @@ public class PipelinedOutputBuffers
             return this;
         }
 
-        return new PipelinedOutputBuffers(getVersion() + 1, type, buffers, true, abandonedBufferIds);
+        return new PipelinedOutputBuffers(getVersion() + 1, type, buffers, true, abandonedBufferIds, consumerNodeInstanceIds);
     }
 
     /**
@@ -225,7 +279,8 @@ public class PipelinedOutputBuffers
                 ImmutableSet.<OutputBufferId>builder()
                         .addAll(abandonedBufferIds)
                         .add(bufferId)
-                        .build());
+                        .build(),
+                consumerNodeInstanceIds);
     }
 
     private void checkHasBuffer(OutputBufferId bufferId, int partition)
@@ -287,13 +342,14 @@ public class PipelinedOutputBuffers
                 noMoreBufferIds == that.noMoreBufferIds &&
                 type == that.type &&
                 buffers.equals(that.buffers) &&
-                abandonedBufferIds.equals(that.abandonedBufferIds);
+                abandonedBufferIds.equals(that.abandonedBufferIds) &&
+                consumerNodeInstanceIds.equals(that.consumerNodeInstanceIds);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(getVersion(), type, buffers, noMoreBufferIds, abandonedBufferIds);
+        return Objects.hash(getVersion(), type, buffers, noMoreBufferIds, abandonedBufferIds, consumerNodeInstanceIds);
     }
 
     @Override
@@ -305,6 +361,7 @@ public class PipelinedOutputBuffers
                 .add("buffers", buffers)
                 .add("noMoreBufferIds", noMoreBufferIds)
                 .add("abandonedBufferIds", abandonedBufferIds)
+                .add("consumerNodeInstanceIds", consumerNodeInstanceIds)
                 .toString();
     }
 }

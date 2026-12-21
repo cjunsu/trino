@@ -108,24 +108,25 @@ public class TestPagePartitionerPool
         PartitionedOutputOperatorFactory factory = createFactory(maxPageSize, outputBuffer, memoryContext);
 
         assertThat(memoryContext.getBytes()).isEqualTo(0);
-        // first split, too small for a flush
+        // first split, too small for a flush (serializer is lazily allocated on first flush)
         long unusedPartitionerBytes = processSplitsConcurrently(factory, memoryContext, split);
         assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(0);
         long bufferedPartitionerBytes = memoryContext.getBytes();
+        long serializerBytes = createTestingPagesSerdeFactory().createSerializer(Optional.empty()).getRetainedSizeInBytes();
 
         // second split makes the split partitioner buffer full so the split is flushed
         processSplitsConcurrently(factory, memoryContext, split);
         assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(1);
-        // The flushed partitioner retains its page builder for reuse.
+        // The flushed partitioner retains its page builder and lazily created serializer for reuse.
         long flushedPartitionerBytes = memoryContext.getBytes();
         assertThat(flushedPartitionerBytes).isGreaterThan(unusedPartitionerBytes);
-        assertThat(bufferedPartitionerBytes).isGreaterThanOrEqualTo(flushedPartitionerBytes + split.getSizeInBytes());
+        assertThat(bufferedPartitionerBytes + serializerBytes).isGreaterThanOrEqualTo(flushedPartitionerBytes + split.getSizeInBytes());
 
-        // One partitioner is reused and one is new. Neither flushes after a single split.
+        // One partitioner is reused (already has serializer) and one is new (no serializer yet). Neither flushes after a single split.
         long retainedBeforeInput = processSplitsConcurrently(factory, memoryContext, split, split);
         assertThat(retainedBeforeInput).isEqualTo(flushedPartitionerBytes + unusedPartitionerBytes);
         assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(1);
-        assertThat(memoryContext.getBytes()).isGreaterThanOrEqualTo(2 * (flushedPartitionerBytes + split.getSizeInBytes()));
+        assertThat(memoryContext.getBytes() + serializerBytes).isGreaterThanOrEqualTo(2 * (flushedPartitionerBytes + split.getSizeInBytes()));
 
         // another pair of splits should flush both buffers
         processSplitsConcurrently(factory, memoryContext, split, split);

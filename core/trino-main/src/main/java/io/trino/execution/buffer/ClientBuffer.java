@@ -19,7 +19,6 @@ import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.Immutable;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.execution.buffer.SerializedPageReference.PagesReleasedListener;
@@ -30,6 +29,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -53,6 +53,7 @@ class ClientBuffer
     private final LongAdder pagesAdded = new LongAdder();
 
     private final AtomicLong bufferedBytes = new AtomicLong();
+    private final AtomicInteger bufferedPages = new AtomicInteger();
 
     @GuardedBy("this")
     private final AtomicLong currentSequenceId = new AtomicLong();
@@ -60,8 +61,8 @@ class ClientBuffer
     @GuardedBy("this")
     private final LinkedList<SerializedPageReference> pages = new LinkedList<>();
 
-    @GuardedBy("this")
-    private boolean noMorePages;
+    private volatile boolean noMorePages;
+    private volatile boolean local;
 
     // destroyed is set when the client sends a DELETE to the buffer
     // this is an acknowledgement that the client has observed the end of the buffer
@@ -106,6 +107,29 @@ class ClientBuffer
         return destroyed;
     }
 
+    public void markLocal()
+    {
+        local = true;
+    }
+
+    public boolean isLocal()
+    {
+        return local;
+    }
+
+    public void abortPendingRead()
+    {
+        PendingRead pendingRead;
+        synchronized (this) {
+            if (this.pendingRead == null || !this.pendingRead.isLocal()) {
+                return;
+            }
+            pendingRead = this.pendingRead;
+            this.pendingRead = null;
+        }
+        pendingRead.completeResultFutureWithEmpty();
+    }
+
     public void destroy()
     {
         List<SerializedPageReference> removedPages;
@@ -115,6 +139,7 @@ class ClientBuffer
             pages.clear();
 
             bufferedBytes.set(0);
+            bufferedPages.set(0);
 
             noMorePages = true;
             destroyed.set(true);
@@ -166,15 +191,26 @@ class ClientBuffer
         this.pages.addAll(pages);
         rowsAdded.add(rowCount);
         pagesAdded.add(pageCount);
+        bufferedPages.addAndGet(pageCount);
         bufferedBytes.addAndGet(bytesAdded);
     }
 
     public ListenableFuture<BufferResult> getPages(long sequenceId, DataSize maxSize)
     {
-        return getPages(sequenceId, maxSize, Optional.empty());
+        return getPages(sequenceId, maxSize, Optional.empty(), false);
+    }
+
+    public ListenableFuture<BufferResult> getPages(long sequenceId, DataSize maxSize, boolean local)
+    {
+        return getPages(sequenceId, maxSize, Optional.empty(), local);
     }
 
     public ListenableFuture<BufferResult> getPages(long sequenceId, DataSize maxSize, Optional<PagesSupplier> pagesSupplier)
+    {
+        return getPages(sequenceId, maxSize, pagesSupplier, false);
+    }
+
+    public ListenableFuture<BufferResult> getPages(long sequenceId, DataSize maxSize, Optional<PagesSupplier> pagesSupplier, boolean local)
     {
         // acknowledge pages first, out side of locks to not trigger callbacks while holding the lock
         acknowledgePages(sequenceId);
@@ -196,7 +232,7 @@ class ClientBuffer
                 }
 
                 // otherwise, wait for more data to arrive
-                pendingRead = new PendingRead(taskInstanceId, sequenceId, maxSize);
+                pendingRead = new PendingRead(taskInstanceId, sequenceId, maxSize, local);
                 return pendingRead.getResultFuture();
             }
         }
@@ -357,7 +393,7 @@ class ClientBuffer
 
         // read the new pages
         long maxBytes = maxSize.toBytes();
-        List<Slice> result = new ArrayList<>();
+        List<ExchangedPage> result = new ArrayList<>();
         long bytes = 0;
 
         for (SerializedPageReference page : pages) {
@@ -366,7 +402,7 @@ class ClientBuffer
             if (!result.isEmpty() && bytes > maxBytes) {
                 break;
             }
-            result.add(page.getSerializedPage());
+            result.add(page.getExchangedPage());
         }
         return new BufferResult(taskInstanceId, sequenceId, sequenceId + result.size(), false, result);
     }
@@ -409,6 +445,7 @@ class ClientBuffer
             verify(currentSequenceId.compareAndSet(oldCurrentSequenceId, oldCurrentSequenceId + pagesToRemove));
 
             // update memory tracking
+            verify(bufferedPages.addAndGet(-pagesToRemove) >= 0);
             verify(bufferedBytes.addAndGet(-bytesRemoved) >= 0);
         }
         //  Dereference pages outside of synchronized block to trigger callbacks
@@ -443,13 +480,20 @@ class ClientBuffer
         private final long taskInstanceId;
         private final long sequenceId;
         private final DataSize maxSize;
+        private final boolean local;
         private final SettableFuture<BufferResult> resultFuture = SettableFuture.create();
 
-        private PendingRead(long taskInstanceId, long sequenceId, DataSize maxSize)
+        private PendingRead(long taskInstanceId, long sequenceId, DataSize maxSize, boolean local)
         {
             this.taskInstanceId = taskInstanceId;
             this.sequenceId = sequenceId;
             this.maxSize = maxSize;
+            this.local = local;
+        }
+
+        public boolean isLocal()
+        {
+            return local;
         }
 
         public long getSequenceId()
@@ -484,5 +528,13 @@ class ClientBuffer
          * @return true if more pages may be produced; false otherwise
          */
         boolean mayHaveMorePages();
+
+        /**
+         * @return true if there is currently at least one buffered page ready to be pulled
+         */
+        default boolean hasBufferedPages()
+        {
+            return false;
+        }
     }
 }

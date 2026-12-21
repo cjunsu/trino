@@ -24,18 +24,22 @@ import io.trino.execution.buffer.SerializedPageReference.PagesReleasedListener;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.plugin.base.util.Lazy;
+import io.trino.spi.Page;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.execution.buffer.BufferState.FLUSHING;
 import static io.trino.execution.buffer.BufferState.NO_MORE_BUFFERS;
+import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
+import static io.trino.execution.buffer.SerializedPageReference.dereferencePage;
 import static io.trino.execution.buffer.SerializedPageReference.dereferencePages;
 import static java.util.Objects.requireNonNull;
 
@@ -60,9 +64,22 @@ public class PartitionedOutputBuffer
             Lazy<LocalMemoryContext> memoryContextSupplier,
             Executor notificationExecutor)
     {
+        this(taskInstanceId, stateMachine, outputBuffers, maxBufferSize, memoryContextSupplier, notificationExecutor, Optional.empty());
+    }
+
+    public PartitionedOutputBuffer(
+            long taskInstanceId,
+            OutputBufferStateMachine stateMachine,
+            PipelinedOutputBuffers outputBuffers,
+            DataSize maxBufferSize,
+            Lazy<LocalMemoryContext> memoryContextSupplier,
+            Executor notificationExecutor,
+            Optional<String> localNodeInstanceId)
+    {
         this.stateMachine = requireNonNull(stateMachine, "stateMachine is null");
 
         requireNonNull(outputBuffers, "outputBuffers is null");
+        requireNonNull(localNodeInstanceId, "localNodeInstanceId is null");
         checkArgument(outputBuffers.getType() == PARTITIONED, "Expected a PARTITIONED output buffer descriptor");
         checkArgument(outputBuffers.isNoMoreBufferIds(), "Expected a final output buffer descriptor");
         this.outputBuffers = outputBuffers;
@@ -75,6 +92,9 @@ public class PartitionedOutputBuffer
         ImmutableList.Builder<ClientBuffer> partitions = ImmutableList.builderWithExpectedSize(outputBuffers.getBuffers().keySet().size());
         for (OutputBufferId bufferId : outputBuffers.getBuffers().keySet()) {
             ClientBuffer partition = new ClientBuffer(taskInstanceId, bufferId, onPagesReleased);
+            if (localNodeInstanceId.isPresent() && localNodeInstanceId.get().equals(outputBuffers.getConsumerNodeInstanceIds().get(bufferId))) {
+                partition.markLocal();
+            }
             partitions.add(partition);
         }
         this.partitions = partitions.build();
@@ -214,12 +234,51 @@ public class PartitionedOutputBuffer
     }
 
     @Override
+    public void enqueuePage(Page page, Supplier<PageSerializer> serializerSupplier, Supplier<PageSerializer> fallbackSerializerFactory)
+    {
+        checkState(partitions.size() == 1, "Expected exactly one partition");
+        enqueuePage(0, page, serializerSupplier, fallbackSerializerFactory);
+    }
+
+    @Override
+    public void enqueuePage(int partitionNumber, Page page, Supplier<PageSerializer> serializerSupplier, Supplier<PageSerializer> fallbackSerializerFactory)
+    {
+        requireNonNull(page, "page is null");
+        requireNonNull(serializerSupplier, "serializerSupplier is null");
+
+        if (!stateMachine.getState().canAddPages()) {
+            return;
+        }
+
+        ClientBuffer partition = partitions.get(partitionNumber);
+        if (!partition.isLocal()) {
+            splitAndSerializePage(page, serializerSupplier.get(), serializedPage -> enqueue(partitionNumber, ImmutableList.of(serializedPage)));
+            return;
+        }
+
+        SerializedPageReference reference = SerializedPageReference.forPage(page, 1);
+
+        totalRowsAdded.add(reference.getPositionCount());
+        totalPagesAdded.add(1);
+        memoryManager.updateMemoryUsage(reference.getRetainedSizeInBytes());
+
+        partition.enqueuePages(ImmutableList.of(reference));
+        dereferencePage(reference, onPagesReleased);
+    }
+
+    @Override
     public ListenableFuture<BufferResult> get(OutputBufferId outputBufferId, long startingSequenceId, DataSize maxSize)
+    {
+        return get(outputBufferId, startingSequenceId, maxSize, false);
+    }
+
+    @Override
+    public ListenableFuture<BufferResult> get(OutputBufferId outputBufferId, long startingSequenceId, DataSize maxSize, boolean local)
     {
         requireNonNull(outputBufferId, "outputBufferId is null");
         checkArgument(maxSize.toBytes() > 0, "maxSize must be at least 1 byte");
 
-        return partitions.get(outputBufferId.id()).getPages(startingSequenceId, maxSize);
+        return partitions.get(outputBufferId.id()).getPages(startingSequenceId, maxSize, local);
     }
 
     @Override
@@ -269,7 +328,7 @@ public class PartitionedOutputBuffer
         if (stateMachine.abort()) {
             memoryManager.setNoBlockOnFull();
             forceFreeMemory();
-            // DO NOT destroy buffers or set no more pages.  The coordinator manages the teardown of failed queries.
+            partitions.forEach(ClientBuffer::abortPendingRead);
         }
     }
 

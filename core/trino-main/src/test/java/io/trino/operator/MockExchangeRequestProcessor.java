@@ -256,7 +256,7 @@ public class MockExchangeRequestProcessor
             // update sequence id
             long nextToken = token.get() + responsePages.size();
 
-            BufferResult bufferResult = new BufferResult(taskInstanceId, token.get(), nextToken, false, responsePages);
+            BufferResult bufferResult = BufferResult.serializedResults(taskInstanceId, token.get(), nextToken, false, responsePages);
             token.set(nextToken);
 
             return bufferResult;

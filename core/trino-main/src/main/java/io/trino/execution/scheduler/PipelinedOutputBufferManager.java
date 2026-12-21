@@ -16,9 +16,16 @@ package io.trino.execution.scheduler;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 
+import java.util.Optional;
+
 interface PipelinedOutputBufferManager
 {
-    void addOutputBuffer(OutputBufferId newBuffer);
+    default void addOutputBuffer(OutputBufferId newBuffer)
+    {
+        addOutputBuffer(newBuffer, Optional.empty());
+    }
+
+    void addOutputBuffer(OutputBufferId newBuffer, Optional<String> consumerNodeInstanceId);
 
     void noMoreBuffers();
 

@@ -394,7 +394,8 @@ public abstract class BaseTestSqlTaskManager
                 new NodeSpillConfig(),
                 new TestingGcMonitor(),
                 noopTracer(),
-                new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()));
+                new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                new NoOpFailureInjector());
     }
 
     private TaskInfo createTask(SqlTaskManager sqlTaskManager, TaskId taskId, Set<ScheduledSplit> splits, OutputBuffers outputBuffers)
@@ -510,7 +511,7 @@ public abstract class BaseTestSqlTaskManager
         }
     }
 
-    private static class NoConnectorServicesProvider
+    public static class NoConnectorServicesProvider
             implements ConnectorServicesProvider
     {
         @Override

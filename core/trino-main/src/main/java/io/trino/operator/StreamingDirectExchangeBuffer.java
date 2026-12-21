@@ -13,6 +13,7 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -20,6 +21,7 @@ import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.execution.TaskId;
+import io.trino.execution.buffer.ExchangedPage;
 import io.trino.spi.TrinoException;
 
 import java.util.ArrayDeque;
@@ -47,7 +49,7 @@ public class StreamingDirectExchangeBuffer
     private final long bufferCapacityInBytes;
 
     @GuardedBy("this")
-    private final Queue<Slice> bufferedPages = new ArrayDeque<>();
+    private final Queue<ExchangedPage> bufferedPages = new ArrayDeque<>();
     private final AtomicLong bufferRetainedSizeInBytes = new AtomicLong();
     @GuardedBy("this")
     private volatile long maxBufferRetainedSizeInBytes;
@@ -83,14 +85,21 @@ public class StreamingDirectExchangeBuffer
     @Override
     public synchronized Slice pollPage()
     {
+        ExchangedPage page = pollExchangedPage();
+        return page == null ? null : page.getSerializedPage();
+    }
+
+    @Override
+    public synchronized ExchangedPage pollExchangedPage()
+    {
         throwIfFailed();
 
         if (closed) {
             return null;
         }
-        Slice page = bufferedPages.poll();
+        ExchangedPage page = bufferedPages.poll();
         if (page != null) {
-            long retained = bufferRetainedSizeInBytes.addAndGet(-page.getRetainedSize());
+            long retained = bufferRetainedSizeInBytes.addAndGet(-page.getRetainedSizeInBytes());
             checkState(retained >= 0, "unexpected bufferRetainedSizeInBytes: %s", retained);
         }
         return page;
@@ -109,9 +118,19 @@ public class StreamingDirectExchangeBuffer
     @Override
     public void addPages(TaskId taskId, List<Slice> pages)
     {
-        long pagesRetainedSizeInBytes = 0;
+        ImmutableList.Builder<ExchangedPage> exchangedPages = ImmutableList.builderWithExpectedSize(pages.size());
         for (Slice page : pages) {
-            pagesRetainedSizeInBytes += page.getRetainedSize();
+            exchangedPages.add(ExchangedPage.serialized(page));
+        }
+        addExchangedPages(taskId, exchangedPages.build());
+    }
+
+    @Override
+    public void addExchangedPages(TaskId taskId, List<ExchangedPage> pages)
+    {
+        long pagesRetainedSizeInBytes = 0;
+        for (ExchangedPage page : pages) {
+            pagesRetainedSizeInBytes += page.getRetainedSizeInBytes();
         }
         synchronized (this) {
             if (closed) {

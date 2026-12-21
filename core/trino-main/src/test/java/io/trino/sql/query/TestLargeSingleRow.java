@@ -14,6 +14,9 @@
 package io.trino.sql.query;
 
 import io.trino.Session;
+import io.trino.execution.FailureInjector;
+import io.trino.execution.TestingFailureInjectionConfig;
+import io.trino.execution.TestingFailureInjector;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.testing.QueryRunner;
@@ -22,6 +25,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.function.Consumer;
 
+import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.trino.SystemSessionProperties.EXCHANGE_COMPRESSION_CODEC;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.StandardErrorCode.PAGE_TOO_LARGE;
@@ -91,7 +95,12 @@ final class TestLargeSingleRow
                 .setSystemProperty(EXCHANGE_COMPRESSION_CODEC, "NONE")
                 .build();
 
-        QueryRunner runner = new StandaloneQueryRunner(session, additionalConfiguration);
+        QueryRunner runner = new StandaloneQueryRunner(session, builder -> {
+            // Force HTTP exchange transport on a single-node server so exchange.http-client.max-response-content-length is exercised
+            builder.setAdditionalModule(binder ->
+                    newOptionalBinder(binder, FailureInjector.class).setBinding().toInstance(new TestingFailureInjector(new TestingFailureInjectionConfig())));
+            additionalConfiguration.accept(builder);
+        });
         runner.installPlugin(new TpchPlugin());
         runner.createCatalog("local", "tpch");
         return runner;

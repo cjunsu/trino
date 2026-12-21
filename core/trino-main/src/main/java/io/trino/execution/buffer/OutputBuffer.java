@@ -13,13 +13,18 @@
  */
 package io.trino.execution.buffer;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.execution.StateMachine.StateChangeListener;
+import io.trino.spi.Page;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
+
+import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 
 public interface OutputBuffer
 {
@@ -66,6 +71,11 @@ public interface OutputBuffer
      */
     ListenableFuture<BufferResult> get(PipelinedOutputBuffers.OutputBufferId bufferId, long token, DataSize maxSize);
 
+    default ListenableFuture<BufferResult> get(PipelinedOutputBuffers.OutputBufferId bufferId, long token, DataSize maxSize, boolean local)
+    {
+        return get(bufferId, token, maxSize);
+    }
+
     /**
      * Acknowledges the previously received pages from the output buffer.
      */
@@ -92,6 +102,16 @@ public interface OutputBuffer
      * page call is ignored.  This can happen with limit queries.
      */
     void enqueue(int partition, List<Slice> pages);
+
+    default void enqueuePage(Page page, Supplier<PageSerializer> serializerSupplier, Supplier<PageSerializer> fallbackSerializerFactory)
+    {
+        splitAndSerializePage(page, serializerSupplier.get(), serializedPage -> enqueue(ImmutableList.of(serializedPage)));
+    }
+
+    default void enqueuePage(int partition, Page page, Supplier<PageSerializer> serializerSupplier, Supplier<PageSerializer> fallbackSerializerFactory)
+    {
+        splitAndSerializePage(page, serializerSupplier.get(), serializedPage -> enqueue(partition, ImmutableList.of(serializedPage)));
+    }
 
     /**
      * Notify buffer that no more pages will be added. Any future calls to enqueue a

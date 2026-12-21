@@ -26,6 +26,7 @@ import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.plugin.base.util.Lazy;
+import io.trino.spi.Page;
 import io.trino.spi.exchange.ExchangeManager;
 import io.trino.spi.exchange.ExchangeSink;
 import io.trino.spi.exchange.ExchangeSinkInstanceHandle;
@@ -38,6 +39,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -57,6 +59,7 @@ public class LazyOutputBuffer
     private final Executor executor;
     private final Runnable notifyStatusChanged;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
+    private final Optional<String> localNodeInstanceId;
 
     // Note: this is a write once field, so an unsynchronized volatile read that returns a non-null value is safe, but if a null value is observed instead
     // a subsequent synchronized read is required to ensure only one thread does the initialization
@@ -80,6 +83,20 @@ public class LazyOutputBuffer
             Runnable notifyStatusChanged,
             ExchangeManagerRegistry exchangeManagerRegistry)
     {
+        this(taskId, taskInstanceId, executor, maxBufferSize, maxBroadcastBufferSize, memoryContextSupplier, notifyStatusChanged, exchangeManagerRegistry, Optional.empty());
+    }
+
+    public LazyOutputBuffer(
+            TaskId taskId,
+            long taskInstanceId,
+            Executor executor,
+            DataSize maxBufferSize,
+            DataSize maxBroadcastBufferSize,
+            Lazy<LocalMemoryContext> memoryContextSupplier,
+            Runnable notifyStatusChanged,
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            Optional<String> localNodeInstanceId)
+    {
         this.taskInstanceId = taskInstanceId;
         this.executor = requireNonNull(executor, "executor is null");
         stateMachine = new OutputBufferStateMachine(taskId, executor);
@@ -89,6 +106,7 @@ public class LazyOutputBuffer
         this.memoryContextSupplier = requireNonNull(memoryContextSupplier, "memoryContextSupplier is null");
         this.notifyStatusChanged = requireNonNull(notifyStatusChanged, "notifyStatusChanged is null");
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
+        this.localNodeInstanceId = requireNonNull(localNodeInstanceId, "localNodeInstanceId is null");
     }
 
     @Override
@@ -176,9 +194,9 @@ public class LazyOutputBuffer
                     }
                     if (newOutputBuffers instanceof PipelinedOutputBuffers outputBuffers) {
                         outputBuffer = switch (outputBuffers.getType()) {
-                            case PARTITIONED -> new PartitionedOutputBuffer(taskInstanceId, stateMachine, outputBuffers, maxBufferSize, memoryContextSupplier, executor);
-                            case BROADCAST -> new BroadcastOutputBuffer(taskInstanceId, stateMachine, maxBroadcastBufferSize, memoryContextSupplier, executor, notifyStatusChanged);
-                            case ARBITRARY -> new ArbitraryOutputBuffer(taskInstanceId, stateMachine, maxBufferSize, memoryContextSupplier, executor);
+                            case PARTITIONED -> new PartitionedOutputBuffer(taskInstanceId, stateMachine, outputBuffers, maxBufferSize, memoryContextSupplier, executor, localNodeInstanceId);
+                            case BROADCAST -> new BroadcastOutputBuffer(taskInstanceId, stateMachine, maxBroadcastBufferSize, memoryContextSupplier, executor, notifyStatusChanged, localNodeInstanceId);
+                            case ARBITRARY -> new ArbitraryOutputBuffer(taskInstanceId, stateMachine, maxBufferSize, memoryContextSupplier, executor, localNodeInstanceId);
                         };
                     }
                     else if (newOutputBuffers instanceof SpoolingOutputBuffers outputBuffers) {
@@ -222,6 +240,12 @@ public class LazyOutputBuffer
     @Override
     public ListenableFuture<BufferResult> get(OutputBufferId bufferId, long token, DataSize maxSize)
     {
+        return get(bufferId, token, maxSize, false);
+    }
+
+    @Override
+    public ListenableFuture<BufferResult> get(OutputBufferId bufferId, long token, DataSize maxSize, boolean local)
+    {
         OutputBuffer outputBuffer = delegate;
         if (outputBuffer == null) {
             synchronized (this) {
@@ -232,14 +256,14 @@ public class LazyOutputBuffer
                         return immediateFuture(emptyResults(taskInstanceId, 0, complete));
                     }
 
-                    PendingRead pendingRead = new PendingRead(bufferId, token, maxSize);
+                    PendingRead pendingRead = new PendingRead(bufferId, token, maxSize, local);
                     pendingReads.add(pendingRead);
                     return pendingRead.getFutureResult();
                 }
                 outputBuffer = delegate;
             }
         }
-        return outputBuffer.get(bufferId, token, maxSize);
+        return outputBuffer.get(bufferId, token, maxSize, local);
     }
 
     @Override
@@ -286,6 +310,20 @@ public class LazyOutputBuffer
     {
         OutputBuffer outputBuffer = getDelegateOutputBufferOrFail();
         outputBuffer.enqueue(partition, pages);
+    }
+
+    @Override
+    public void enqueuePage(Page page, Supplier<PageSerializer> serializerSupplier, Supplier<PageSerializer> fallbackSerializerFactory)
+    {
+        OutputBuffer outputBuffer = getDelegateOutputBufferOrFail();
+        outputBuffer.enqueuePage(page, serializerSupplier, fallbackSerializerFactory);
+    }
+
+    @Override
+    public void enqueuePage(int partition, Page page, Supplier<PageSerializer> serializerSupplier, Supplier<PageSerializer> fallbackSerializerFactory)
+    {
+        OutputBuffer outputBuffer = getDelegateOutputBufferOrFail();
+        outputBuffer.enqueuePage(partition, page, serializerSupplier, fallbackSerializerFactory);
     }
 
     @Override
@@ -398,14 +436,16 @@ public class LazyOutputBuffer
         private final OutputBufferId bufferId;
         private final long startingSequenceId;
         private final DataSize maxSize;
+        private final boolean local;
 
         private final SettableFuture<BufferResult> futureResult = SettableFuture.create();
 
-        public PendingRead(OutputBufferId bufferId, long startingSequenceId, DataSize maxSize)
+        public PendingRead(OutputBufferId bufferId, long startingSequenceId, DataSize maxSize, boolean local)
         {
             this.bufferId = requireNonNull(bufferId, "bufferId is null");
             this.startingSequenceId = startingSequenceId;
             this.maxSize = requireNonNull(maxSize, "maxSize is null");
+            this.local = local;
         }
 
         public SettableFuture<BufferResult> getFutureResult()
@@ -420,7 +460,7 @@ public class LazyOutputBuffer
             }
 
             try {
-                ListenableFuture<BufferResult> result = delegate.get(bufferId, startingSequenceId, maxSize);
+                ListenableFuture<BufferResult> result = delegate.get(bufferId, startingSequenceId, maxSize, local);
                 futureResult.setFuture(result);
             }
             catch (Exception e) {

@@ -25,25 +25,46 @@ public record BufferResult(
         long token,
         long nextToken,
         boolean bufferComplete,
-        List<Slice> serializedPages)
+        List<ExchangedPage> pages)
 {
     public static BufferResult emptyResults(long taskInstanceId, long token, boolean bufferComplete)
     {
         return new BufferResult(taskInstanceId, token, token, bufferComplete, ImmutableList.of());
     }
 
+    public static BufferResult serializedResults(long taskInstanceId, long token, long nextToken, boolean bufferComplete, List<Slice> serializedPages)
+    {
+        ImmutableList.Builder<ExchangedPage> pages = ImmutableList.builderWithExpectedSize(serializedPages.size());
+        for (Slice serializedPage : serializedPages) {
+            pages.add(ExchangedPage.serialized(serializedPage));
+        }
+        return new BufferResult(taskInstanceId, token, nextToken, bufferComplete, pages.build());
+    }
+
     public BufferResult
     {
-        serializedPages = ImmutableList.copyOf(requireNonNull(serializedPages, "serializedPages is null"));
+        pages = ImmutableList.copyOf(requireNonNull(pages, "pages is null"));
+    }
+
+    public List<Slice> serializedPages()
+    {
+        if (pages.isEmpty()) {
+            return ImmutableList.of();
+        }
+        ImmutableList.Builder<Slice> result = ImmutableList.builderWithExpectedSize(pages.size());
+        for (ExchangedPage page : pages) {
+            result.add(page.getSerializedPage());
+        }
+        return result.build();
     }
 
     public int size()
     {
-        return serializedPages.size();
+        return pages.size();
     }
 
     public boolean isEmpty()
     {
-        return serializedPages.isEmpty();
+        return pages.isEmpty();
     }
 }

@@ -18,6 +18,8 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 
+import java.util.Optional;
+
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BROADCAST_PARTITION_ID;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
 
@@ -29,7 +31,7 @@ class BroadcastPipelinedOutputBufferManager
     private PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(BROADCAST);
 
     @Override
-    public synchronized void addOutputBuffer(OutputBufferId newBuffer)
+    public synchronized void addOutputBuffer(OutputBufferId newBuffer, Optional<String> consumerNodeInstanceId)
     {
         if (outputBuffers.isNoMoreBufferIds()) {
             // a stage can move to a final state (e.g., failed) while scheduling, so ignore
@@ -38,7 +40,7 @@ class BroadcastPipelinedOutputBufferManager
         }
 
         // Note: it does not matter which partition id the task is using, in broadcast all tasks read from the same partition
-        PipelinedOutputBuffers newOutputBuffers = outputBuffers.withBuffer(newBuffer, BROADCAST_PARTITION_ID);
+        PipelinedOutputBuffers newOutputBuffers = outputBuffers.withBuffer(newBuffer, BROADCAST_PARTITION_ID, consumerNodeInstanceId);
 
         // don't update if nothing changed
         if (newOutputBuffers != outputBuffers) {

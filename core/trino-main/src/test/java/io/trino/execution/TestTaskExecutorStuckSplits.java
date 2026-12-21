@@ -142,6 +142,7 @@ public class TestTaskExecutorStuckSplits
                 new TestingGcMonitor(),
                 noopTracer(),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                new NoOpFailureInjector(),
                 stuckSplitStackTracePredicate);
     }
 

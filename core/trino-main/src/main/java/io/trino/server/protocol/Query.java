@@ -43,6 +43,7 @@ import io.trino.execution.QueryExecution;
 import io.trino.execution.QueryManager;
 import io.trino.execution.QueryState;
 import io.trino.execution.StageId;
+import io.trino.execution.buffer.ExchangedPage;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.SimpleLocalMemoryContext;
@@ -627,21 +628,27 @@ class Query
         try {
             long bytes = 0;
             while (bytes < targetResultBytes) {
-                Slice serializedPage = exchangeDataSource.pollPage();
-                if (serializedPage == null) {
+                ExchangedPage exchangedPage = exchangeDataSource.pollPage();
+                if (exchangedPage == null) {
                     break;
                 }
 
-                // Lazy initialization is required because the encryption key depends on whether
-                // the exchange uses external storage (spooling) or direct exchange. This is determined
-                // by LazyExchangeDataSource, which resolves the concrete exchange type only after
-                // the first input is delivered — which happens after Query is created.
-                if (deserializer == null) {
-                    Optional<Slice> effectiveKey = ExchangeEncryptionKey.keyFor(session, exchangeDataSource);
-                    deserializer = serdeFactory.createDeserializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey));
+                Page page;
+                if (exchangedPage.isSerialized()) {
+                    // Lazy initialization is required because the encryption key depends on whether
+                    // the exchange uses external storage (spooling) or direct exchange. This is determined
+                    // by LazyExchangeDataSource, which resolves the concrete exchange type only after
+                    // the first input is delivered — which happens after Query is created.
+                    if (deserializer == null) {
+                        Optional<Slice> effectiveKey = ExchangeEncryptionKey.keyFor(session, exchangeDataSource);
+                        deserializer = serdeFactory.createDeserializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey));
+                    }
+                    page = deserializer.deserialize(exchangedPage.getSerializedPage());
+                }
+                else {
+                    page = exchangedPage.getPage();
                 }
 
-                Page page = deserializer.deserialize(serializedPage);
                 bytes += estimateJsonSize(page);
                 resultBuilder.addPage(page);
             }

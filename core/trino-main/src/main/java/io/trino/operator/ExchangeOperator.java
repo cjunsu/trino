@@ -23,6 +23,7 @@ import io.trino.exchange.ExchangeEncryptionKey;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.exchange.LazyExchangeDataSource;
 import io.trino.execution.TaskId;
+import io.trino.execution.buffer.ExchangedPage;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.LocalMemoryContext;
@@ -249,26 +250,37 @@ public class ExchangeOperator
     @Override
     public Page getOutput()
     {
-        Slice page = exchangeDataSource.pollPage();
-        if (page == null) {
+        ExchangedPage exchangedPage = exchangeDataSource.pollPage();
+        if (exchangedPage == null) {
             return null;
         }
 
-        // Lazy initialization is required because the encryption key depends on whether
-        // the exchange uses external storage (spooling) or direct exchange. This is determined
-        // by LazyExchangeDataSource, which resolves the concrete exchange type only after
-        // the first split is delivered — which happens after the operator is created.
-        if (deserializer == null) {
-            Optional<Slice> effectiveKey = ExchangeEncryptionKey.keyFor(operatorContext.getSession(), exchangeDataSource);
-            deserializer = serdeFactory.createDeserializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey));
+        Page page;
+        long networkBytes;
+        if (exchangedPage.isSerialized()) {
+            // Lazy initialization is required because the encryption key depends on whether
+            // the exchange uses external storage (spooling) or direct exchange. This is determined
+            // by LazyExchangeDataSource, which resolves the concrete exchange type only after
+            // the first split is delivered — which happens after the operator is created.
+            if (deserializer == null) {
+                Optional<Slice> effectiveKey = ExchangeEncryptionKey.keyFor(operatorContext.getSession(), exchangeDataSource);
+                deserializer = serdeFactory.createDeserializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey));
+            }
+
+            Slice serializedPage = exchangedPage.getSerializedPage();
+            page = deserializer.deserialize(serializedPage);
+            deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
+            networkBytes = serializedPage.length();
+        }
+        else {
+            page = exchangedPage.getPage();
+            networkBytes = 0;
         }
 
-        Page deserializedPage = deserializer.deserialize(page);
-        deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
-        operatorContext.recordNetworkInput(page.length(), deserializedPage.getPositionCount());
-        operatorContext.recordProcessedInput(deserializedPage.getSizeInBytes(), deserializedPage.getPositionCount());
+        operatorContext.recordNetworkInput(networkBytes, page.getPositionCount());
+        operatorContext.recordProcessedInput(page.getSizeInBytes(), page.getPositionCount());
 
-        return deserializedPage;
+        return page;
     }
 
     @Override

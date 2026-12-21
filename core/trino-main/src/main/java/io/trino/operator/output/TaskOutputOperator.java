@@ -13,7 +13,6 @@
  */
 package io.trino.operator.output;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.trino.exchange.ExchangeEncryptionKey;
@@ -34,7 +33,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 
-import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static java.util.Objects.requireNonNull;
 
 public class TaskOutputOperator
@@ -155,16 +153,29 @@ public class TaskOutputOperator
         }
 
         page = pagePreprocessor.apply(page);
+        long pageSizeInBytes = page.getSizeInBytes();
+        int positionCount = page.getPositionCount();
 
-        if (serializer == null) {
-            Optional<Slice> effectiveKey = ExchangeEncryptionKey.keyFor(operatorContext.getSession(), outputBuffer);
-            serializer = serdeFactory.createSerializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey));
+        outputBuffer.enqueuePage(page, this::getOrCreateSerializer, this::createSerializer);
+        if (serializer != null) {
+            operatorContext.localUserMemoryContext().setBytes(serializer.getRetainedSizeInBytes());
         }
-
-        splitAndSerializePage(page, serializer, serializedPage -> outputBuffer.enqueue(ImmutableList.of(serializedPage)));
-        operatorContext.localUserMemoryContext().setBytes(serializer.getRetainedSizeInBytes());
-        operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
+        operatorContext.recordOutput(pageSizeInBytes, positionCount);
         updateMetrics();
+    }
+
+    private PageSerializer getOrCreateSerializer()
+    {
+        if (serializer == null) {
+            serializer = createSerializer();
+        }
+        return serializer;
+    }
+
+    private PageSerializer createSerializer()
+    {
+        Optional<Slice> effectiveKey = ExchangeEncryptionKey.keyFor(operatorContext.getSession(), outputBuffer);
+        return serdeFactory.createSerializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey));
     }
 
     @Override

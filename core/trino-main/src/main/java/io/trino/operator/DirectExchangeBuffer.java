@@ -13,9 +13,11 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.trino.execution.TaskId;
+import io.trino.execution.buffer.ExchangedPage;
 
 import java.io.Closeable;
 import java.util.List;
@@ -32,9 +34,24 @@ public interface DirectExchangeBuffer
 
     Slice pollPage();
 
+    default ExchangedPage pollExchangedPage()
+    {
+        Slice page = pollPage();
+        return page == null ? null : ExchangedPage.serialized(page);
+    }
+
     void addTask(TaskId taskId);
 
     void addPages(TaskId taskId, List<Slice> pages);
+
+    default void addExchangedPages(TaskId taskId, List<ExchangedPage> pages)
+    {
+        ImmutableList.Builder<Slice> serializedPages = ImmutableList.builderWithExpectedSize(pages.size());
+        for (ExchangedPage page : pages) {
+            serializedPages.add(page.getSerializedPage());
+        }
+        addPages(taskId, serializedPages.build());
+    }
 
     void taskFinished(TaskId taskId);
 

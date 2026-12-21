@@ -342,7 +342,8 @@ public class PipelinedStageExecution
 
         // update output buffers
         OutputBufferId outputBufferId = new OutputBufferId(task.getTaskId().partitionId());
-        updateSourceTasksOutputBuffers(outputBufferManager -> outputBufferManager.addOutputBuffer(outputBufferId));
+        Optional<String> consumerNodeInstanceId = Optional.of(node.getInstanceId());
+        updateSourceTasksOutputBuffers(outputBufferManager -> outputBufferManager.addOutputBuffer(outputBufferId, consumerNodeInstanceId));
 
         return Optional.of(task);
     }

@@ -26,6 +26,7 @@ import io.trino.exchange.LazyExchangeDataSource;
 import io.trino.execution.QueryManager;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.QueryState;
+import io.trino.execution.buffer.ExchangedPage;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.SimpleLocalMemoryContext;
@@ -136,14 +137,20 @@ public class DirectTrinoClient
                             !exchangeDataSource.isFinished() &&
                             !(dispatchQuery.getState() == FINISHING && dispatchQuery.getFullQueryInfo().getStages().isEmpty());
                     state = queryManager.getQueryState(queryId)) {
-                for (Slice serializedPage = exchangeDataSource.pollPage(); serializedPage != null; serializedPage = exchangeDataSource.pollPage()) {
+                for (ExchangedPage exchangedPage = exchangeDataSource.pollPage(); exchangedPage != null; exchangedPage = exchangeDataSource.pollPage()) {
                     // record heartbeat for each page to avoid query timeout during large result sets
                     dispatchQuery.recordHeartbeat();
-                    if (pageDeserializer == null) {
-                        Optional<Slice> encryptionKey = ExchangeEncryptionKey.keyFor(dispatchQuery.getSession(), exchangeDataSource);
-                        pageDeserializer = serdeFactory.createDeserializer(encryptionKey.map(Ciphers::deserializeAesEncryptionKey));
+                    Page page;
+                    if (exchangedPage.isSerialized()) {
+                        if (pageDeserializer == null) {
+                            Optional<Slice> encryptionKey = ExchangeEncryptionKey.keyFor(dispatchQuery.getSession(), exchangeDataSource);
+                            pageDeserializer = serdeFactory.createDeserializer(encryptionKey.map(Ciphers::deserializeAesEncryptionKey));
+                        }
+                        page = pageDeserializer.deserialize(exchangedPage.getSerializedPage());
                     }
-                    Page page = pageDeserializer.deserialize(serializedPage);
+                    else {
+                        page = exchangedPage.getPage();
+                    }
                     queryResultsListener.consumeOutputPage(page);
                 }
 

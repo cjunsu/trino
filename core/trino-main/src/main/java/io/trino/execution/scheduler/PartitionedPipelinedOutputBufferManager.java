@@ -20,6 +20,9 @@ import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.sql.planner.PartitioningHandle;
 
+import java.util.Map;
+import java.util.Optional;
+
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
@@ -32,7 +35,13 @@ public class PartitionedPipelinedOutputBufferManager
 
     public PartitionedPipelinedOutputBufferManager(PartitioningHandle partitioningHandle, int partitionCount)
     {
+        this(partitioningHandle, partitionCount, ImmutableMap.of());
+    }
+
+    public PartitionedPipelinedOutputBufferManager(PartitioningHandle partitioningHandle, int partitionCount, Map<OutputBufferId, String> consumerNodeInstanceIds)
+    {
         checkArgument(partitionCount >= 1, "partitionCount must be at least 1");
+        requireNonNull(consumerNodeInstanceIds, "consumerNodeInstanceIds is null");
 
         ImmutableMap.Builder<OutputBufferId, Integer> partitions = ImmutableMap.builder();
         for (int partition = 0; partition < partitionCount; partition++) {
@@ -40,12 +49,12 @@ public class PartitionedPipelinedOutputBufferManager
         }
 
         outputBuffers = PipelinedOutputBuffers.createInitial(requireNonNull(partitioningHandle, "partitioningHandle is null"))
-                .withBuffers(partitions.buildOrThrow())
+                .withBuffers(partitions.buildOrThrow(), consumerNodeInstanceIds)
                 .withNoMoreBufferIds();
     }
 
     @Override
-    public synchronized void addOutputBuffer(OutputBufferId newBuffer)
+    public synchronized void addOutputBuffer(OutputBufferId newBuffer, Optional<String> consumerNodeInstanceId)
     {
         // All buffers are created in the constructor, so just validate that this isn't
         // a request to add a new buffer

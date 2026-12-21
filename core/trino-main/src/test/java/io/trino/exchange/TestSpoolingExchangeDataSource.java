@@ -14,6 +14,7 @@
 package io.trino.exchange;
 
 import io.airlift.slice.Slice;
+import io.trino.execution.buffer.ExchangedPage;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.exchange.ExchangeSource;
@@ -40,7 +41,7 @@ public class TestSpoolingExchangeDataSource
         LocalMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
         SpoolingExchangeDataSource dataSource = new SpoolingExchangeDataSource(new TestingExchangeSource(PAGE, 123, () -> {}), memoryContext);
 
-        assertThat(dataSource.pollPage()).isEqualTo(PAGE);
+        assertThat(dataSource.pollPage()).isEqualTo(ExchangedPage.serialized(PAGE));
         assertThat(memoryContext.getBytes()).isEqualTo(123);
 
         dataSource.close();
@@ -61,7 +62,7 @@ public class TestSpoolingExchangeDataSource
         });
         dataSource.set(new SpoolingExchangeDataSource(exchangeSource, memoryContext));
 
-        assertThat(dataSource.get().pollPage()).isEqualTo(PAGE);
+        assertThat(dataSource.get().pollPage()).isEqualTo(ExchangedPage.serialized(PAGE));
         assertThat(memoryContext.getBytes()).isEqualTo(0);
     }
 

@@ -17,6 +17,8 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 
+import java.util.Optional;
+
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 
 public class ScaledPipelinedOutputBufferManager
@@ -27,7 +29,7 @@ public class ScaledPipelinedOutputBufferManager
 
     @SuppressWarnings("ObjectEquality")
     @Override
-    public synchronized void addOutputBuffer(OutputBufferId newBuffer)
+    public synchronized void addOutputBuffer(OutputBufferId newBuffer, Optional<String> consumerNodeInstanceId)
     {
         if (outputBuffers.isNoMoreBufferIds()) {
             // a stage can move to a final state (e.g., failed) while scheduling, so ignore
@@ -35,7 +37,7 @@ public class ScaledPipelinedOutputBufferManager
             return;
         }
 
-        PipelinedOutputBuffers newOutputBuffers = outputBuffers.withBuffer(newBuffer, newBuffer.id());
+        PipelinedOutputBuffers newOutputBuffers = outputBuffers.withBuffer(newBuffer, newBuffer.id(), consumerNodeInstanceId);
 
         // don't update if nothing changed
         if (newOutputBuffers != outputBuffers) {

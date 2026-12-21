@@ -732,19 +732,18 @@ public class TestPagePartitioner
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         TestOutputBuffer outputBuffer = new TestOutputBuffer();
         OperatorContext operatorContext = operatorContext();
-        long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
         PositionsAppenderPageBuilder expectedBuilder = PositionsAppenderPageBuilder.withMaxPageSize(DEFAULT_MAX_PAGE_SIZE_IN_BYTES, ImmutableList.of(BIGINT), POSITIONS_APPENDER_FACTORY);
         try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT).withMemoryContext(memoryContext).build()) {
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes);
+            assertThat(memoryContext.getBytes()).isZero();
 
             // Both the row-wise and the columnar page go entirely to partition 1.
             for (Page page : ImmutableList.of(new Page(createLongsBlock(1)), new Page(createLongsBlock(3, 5, 7, 9)))) {
                 partitioner.partitionPage(page, operatorContext);
                 expectedBuilder.appendToOutputPartition(page);
-                assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes + expectedBuilder.getRetainedSizeInBytes());
+                assertThat(memoryContext.getBytes()).isEqualTo(expectedBuilder.getRetainedSizeInBytes());
             }
             partitioner.prepareForRelease(operatorContext);
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes + expectedBuilder.getRetainedSizeInBytes());
+            assertThat(memoryContext.getBytes()).isEqualTo(expectedBuilder.getRetainedSizeInBytes());
         }
         assertThat(memoryContext.getBytes()).isZero();
         assertThat(outputBuffer.getEnqueued(0)).isEmpty();

@@ -17,6 +17,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
+import io.trino.execution.buffer.ExchangedPage;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.OperatorInfo;
 import io.trino.spi.exchange.ExchangeSource;
@@ -56,7 +57,7 @@ public class SpoolingExchangeDataSource
     }
 
     @Override
-    public Slice pollPage()
+    public ExchangedPage pollPage()
     {
         ExchangeSource exchangeSource = this.exchangeSource;
         if (exchangeSource == null) {
@@ -65,7 +66,7 @@ public class SpoolingExchangeDataSource
 
         Slice data = exchangeSource.read();
         updateMemoryUsage(exchangeSource.getMemoryUsage());
-        return data;
+        return data == null ? null : ExchangedPage.serialized(data);
     }
 
     private synchronized void updateMemoryUsage(long bytes)

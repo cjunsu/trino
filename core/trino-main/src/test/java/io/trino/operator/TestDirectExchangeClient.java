@@ -38,6 +38,7 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
+import io.trino.execution.buffer.ExchangedPage;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.SimpleLocalMemoryContext;
@@ -77,7 +78,6 @@ import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.execution.TestSqlTaskExecution.TASK_ID;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
-import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
@@ -598,11 +598,11 @@ public class TestDirectExchangeClient
         List<Page> pages = new ArrayList<>();
         PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
         while (!exchangeClient.isFinished()) {
-            Slice page = exchangeClient.pollPage();
+            ExchangedPage page = exchangeClient.pollPage();
             if (page == null) {
                 break;
             }
-            pages.add(deserializer.deserialize(page));
+            pages.add(page.isSerialized() ? deserializer.deserialize(page.getSerializedPage()) : page.getPage());
         }
 
         assertThat(pages).hasSize(2);
@@ -1136,17 +1136,18 @@ public class TestDirectExchangeClient
         return serdeFactory.createSerializer(Optional.empty()).serialize(createPage(size));
     }
 
-    private static Slice getNextPage(DirectExchangeClient exchangeClient)
+    private static ExchangedPage getNextPage(DirectExchangeClient exchangeClient)
     {
-        ListenableFuture<Slice> futurePage = Futures.transform(exchangeClient.isBlocked(), _ -> exchangeClient.isFinished() ? null : exchangeClient.pollPage(), directExecutor());
+        ListenableFuture<ExchangedPage> futurePage = Futures.transform(exchangeClient.isBlocked(), _ -> exchangeClient.isFinished() ? null : exchangeClient.pollPage(), directExecutor());
         return tryGetFutureValue(futurePage, 100, TimeUnit.SECONDS).orElse(null);
     }
 
-    private void assertPageEquals(Slice actualPage, Page expectedPage)
+    private void assertPageEquals(ExchangedPage actualPage, Page expectedPage)
     {
         assertThat(actualPage).isNotNull();
-        assertThat(getSerializedPagePositionCount(actualPage)).isEqualTo(expectedPage.getPositionCount());
-        assertThat(serdeFactory.createDeserializer(Optional.empty()).deserialize(actualPage).getChannelCount()).isEqualTo(expectedPage.getChannelCount());
+        Page page = actualPage.isSerialized() ? serdeFactory.createDeserializer(Optional.empty()).deserialize(actualPage.getSerializedPage()) : actualPage.getPage();
+        assertThat(page.getPositionCount()).isEqualTo(expectedPage.getPositionCount());
+        assertThat(page.getChannelCount()).isEqualTo(expectedPage.getChannelCount());
     }
 
     private static void assertStatus(

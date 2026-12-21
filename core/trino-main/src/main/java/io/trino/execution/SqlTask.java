@@ -129,6 +129,7 @@ public class SqlTask
             TaskId taskId,
             URI location,
             String nodeId,
+            Optional<String> localNodeInstanceId,
             QueryContext queryContext,
             Tracer tracer,
             SqlTaskExecutionFactory sqlTaskExecutionFactory,
@@ -140,7 +141,7 @@ public class SqlTask
             ExchangeManagerRegistry exchangeManagerRegistry,
             CounterStat failedTasks)
     {
-        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, onPlan, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry);
+        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, localNodeInstanceId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, onPlan, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry);
         sqlTask.initialize(onDone, failedTasks);
         return sqlTask;
     }
@@ -149,6 +150,7 @@ public class SqlTask
             TaskId taskId,
             URI location,
             String nodeId,
+            Optional<String> localNodeInstanceId,
             QueryContext queryContext,
             Tracer tracer,
             SqlTaskExecutionFactory sqlTaskExecutionFactory,
@@ -179,7 +181,8 @@ public class SqlTask
                 // because we haven't created the task context that holds the memory context yet.
                 Lazy.from(() -> queryContext.getTaskContextByTaskId(taskId).aggregateUserMemoryContext().newLocalMemoryContext(LazyOutputBuffer.class.getSimpleName())),
                 this::notifyStatusChanged,
-                exchangeManagerRegistry);
+                exchangeManagerRegistry,
+                localNodeInstanceId);
         taskStateMachine = new TaskStateMachine(taskId, taskNotificationExecutor);
     }
 
@@ -620,10 +623,15 @@ public class SqlTask
 
     public ListenableFuture<BufferResult> getTaskResults(PipelinedOutputBuffers.OutputBufferId bufferId, long startingSequenceId, DataSize maxSize)
     {
+        return getTaskResults(bufferId, startingSequenceId, maxSize, false);
+    }
+
+    public ListenableFuture<BufferResult> getTaskResults(PipelinedOutputBuffers.OutputBufferId bufferId, long startingSequenceId, DataSize maxSize, boolean local)
+    {
         requireNonNull(bufferId, "bufferId is null");
         checkArgument(maxSize.toBytes() > 0, "maxSize must be at least 1 byte");
 
-        return outputBuffer.get(bufferId, startingSequenceId, maxSize);
+        return outputBuffer.get(bufferId, startingSequenceId, maxSize, local);
     }
 
     public void acknowledgeTaskResults(PipelinedOutputBuffers.OutputBufferId bufferId, long sequenceId)

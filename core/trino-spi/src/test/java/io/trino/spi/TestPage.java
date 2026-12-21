@@ -16,6 +16,7 @@ package io.trino.spi;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
@@ -265,6 +266,81 @@ final class TestPage
         assertThat(page.getBlock(1)).isInstanceOf(LongArrayBlock.class);
         assertThat(VARBINARY.getSlice(page.getBlock(0), 50)).isEqualTo(dictionaryValues[100]);
         assertThat(BIGINT.getLong(page.getBlock(1), 50)).isEqualTo(dictionaryValues[100].length());
+    }
+
+    @Test
+    public void testCompactOverRetainedBlockAlongsideRleBlock()
+    {
+        long[] largeArray = new long[150_000];
+        for (int i = 0; i < largeArray.length; i++) {
+            largeArray[i] = i;
+        }
+        Block slicedBlock = new LongArrayBlock(largeArray.length, Optional.empty(), largeArray).getRegion(0, 256);
+        assertThat(slicedBlock.getRetainedSizeInBytes()).isGreaterThan(1_000_000);
+
+        Block rleValue = createSlicesBlock(new Slice[] {Slices.utf8Slice("x".repeat(8_000))}).copyRegion(0, 1);
+        Block rleBlock = RunLengthEncodedBlock.create(rleValue, 256);
+
+        Page page = new Page(slicedBlock, rleBlock);
+        assertThat(page.getRetainedSizeInBytes()).isLessThanOrEqualTo(page.getSizeInBytes());
+
+        page.compact();
+
+        assertThat(page.getBlock(0).getRetainedSizeInBytes()).isLessThan(8_000);
+        assertThat(page.getBlock(1)).isSameAs(rleBlock);
+        assertThat(page.getRetainedSizeInBytes()).isLessThan(32_000);
+        assertBigintValues(page.getBlock(0), slicedBlock);
+    }
+
+    @Test
+    public void testCompactRleBlockWithOverRetainedValue()
+    {
+        long[] largeArray = new long[150_000];
+        largeArray[42] = 999L;
+        Block singleValueSlice = new LongArrayBlock(largeArray.length, Optional.empty(), largeArray).getRegion(42, 1);
+        Block rleBlock = RunLengthEncodedBlock.create(singleValueSlice, 200_000);
+        assertThat(rleBlock.getRetainedSizeInBytes()).isLessThanOrEqualTo(rleBlock.getSizeInBytes());
+
+        Page page = new Page(rleBlock);
+        page.compact();
+
+        assertThat(page.getBlock(0)).isInstanceOf(RunLengthEncodedBlock.class);
+        assertThat(page.getBlock(0).getRetainedSizeInBytes()).isLessThan(1_000);
+        assertThat(page.getRetainedSizeInBytes()).isLessThan(1_000);
+        assertThat(BIGINT.getLong(page.getBlock(0), 0)).isEqualTo(999L);
+        assertThat(BIGINT.getLong(page.getBlock(0), 199_999)).isEqualTo(999L);
+    }
+
+    @Test
+    public void testCompactDictionaryBlockAlongsideRleBlock()
+    {
+        Slice[] dictionaryValues = createExpectedValues(500);
+        Block dictionaryBlock = DictionaryBlock.create(10, createSlicesBlock(dictionaryValues), new int[] {0, 1, 2, 0, 1, 2, 0, 1, 2, 0});
+        Block rleValue = createSlicesBlock(new Slice[] {Slices.utf8Slice("x".repeat(50_000))}).copyRegion(0, 1);
+        Block rleBlock = RunLengthEncodedBlock.create(rleValue, 10);
+
+        Page page = new Page(dictionaryBlock, rleBlock);
+        assertThat(page.getRetainedSizeInBytes()).isLessThanOrEqualTo(page.getSizeInBytes());
+
+        page.compact();
+
+        assertThat(((DictionaryBlock) page.getBlock(0)).isCompact()).isTrue();
+        assertThat(((DictionaryBlock) page.getBlock(0)).getDictionary().getPositionCount()).isEqualTo(3);
+        assertThat(page.getBlock(1)).isSameAs(rleBlock);
+    }
+
+    @Test
+    public void testCompactPreservesAlreadyCompactBlocks()
+    {
+        Block longs = createLongsBlock(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+        Block rleValue = createSlicesBlock(new Slice[] {Slices.utf8Slice("abc")}).copyRegion(0, 1);
+        Block rleBlock = RunLengthEncodedBlock.create(rleValue, 10);
+
+        Page page = new Page(longs, rleBlock);
+        page.compact();
+
+        assertThat(page.getBlock(0)).isSameAs(longs);
+        assertThat(page.getBlock(1)).isSameAs(rleBlock);
     }
 
     @Test

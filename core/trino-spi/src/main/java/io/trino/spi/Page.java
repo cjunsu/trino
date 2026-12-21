@@ -16,6 +16,8 @@ package io.trino.spi;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.DictionaryId;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -171,29 +173,67 @@ public final class Page
 
     public void compact()
     {
-        if (getRetainedSizeInBytes() <= getSizeInBytes()) {
-            return;
-        }
+        boolean compacted = false;
+        boolean hasOverRetainedDictionary = false;
 
         for (int i = 0; i < blocks.length; i++) {
             Block block = blocks[i];
             if (block instanceof DictionaryBlock) {
-                continue;
+                if (block.getRetainedSizeInBytes() > block.getSizeInBytes()) {
+                    hasOverRetainedDictionary = true;
+                }
             }
-            // Compact the block
-            blocks[i] = block.copyRegion(0, block.getPositionCount());
+            else if (block instanceof RunLengthEncodedBlock rleBlock) {
+                ValueBlock value = rleBlock.getValue();
+                if (value.getRetainedSizeInBytes() > value.getSizeInBytes()) {
+                    Block compactedBlock = rleBlock.copyRegion(0, rleBlock.getPositionCount());
+                    if (compactedBlock != block) {
+                        blocks[i] = compactedBlock;
+                        compacted = true;
+                    }
+                }
+            }
+            else if (block.getRetainedSizeInBytes() > block.getSizeInBytes()) {
+                Block compactedBlock = block.copyRegion(0, block.getPositionCount());
+                if (compactedBlock != block) {
+                    blocks[i] = compactedBlock;
+                    compacted = true;
+                }
+            }
         }
 
-        Map<DictionaryId, DictionaryBlockIndexes> dictionaryBlocks = getRelatedDictionaryBlocks();
-        for (DictionaryBlockIndexes blockIndexes : dictionaryBlocks.values()) {
-            List<? extends Block> compactBlocks = DictionaryBlock.compactRelatedBlocks(blockIndexes.getBlocks());
-            List<Integer> indexes = blockIndexes.getIndexes();
-            for (int i = 0; i < compactBlocks.size(); i++) {
-                blocks[indexes.get(i)] = compactBlocks.get(i);
+        if (hasOverRetainedDictionary) {
+            Map<DictionaryId, DictionaryBlockIndexes> dictionaryBlocks = getRelatedDictionaryBlocks();
+            for (DictionaryBlockIndexes blockIndexes : dictionaryBlocks.values()) {
+                if (!hasOverRetainedBlock(blockIndexes.getBlocks())) {
+                    continue;
+                }
+                List<? extends Block> compactBlocks = DictionaryBlock.compactRelatedBlocks(blockIndexes.getBlocks());
+                List<Integer> indexes = blockIndexes.getIndexes();
+                for (int i = 0; i < compactBlocks.size(); i++) {
+                    Block compactedBlock = compactBlocks.get(i);
+                    int index = indexes.get(i);
+                    if (compactedBlock != blocks[index]) {
+                        blocks[index] = compactedBlock;
+                        compacted = true;
+                    }
+                }
             }
         }
 
-        updateRetainedSize();
+        if (compacted) {
+            updateRetainedSize();
+        }
+    }
+
+    private static boolean hasOverRetainedBlock(List<DictionaryBlock> blocks)
+    {
+        for (DictionaryBlock block : blocks) {
+            if (block.getRetainedSizeInBytes() > block.getSizeInBytes()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Map<DictionaryId, DictionaryBlockIndexes> getRelatedDictionaryBlocks()

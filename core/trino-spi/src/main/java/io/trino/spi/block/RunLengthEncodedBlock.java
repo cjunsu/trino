@@ -157,7 +157,11 @@ public final class RunLengthEncodedBlock
     public Block copyRegion(int positionOffset, int length)
     {
         checkValidRegion(positionCount, positionOffset, length);
-        return create(value.copyRegion(0, 1), length);
+        ValueBlock newValue = value.copyRegion(0, 1);
+        if (newValue == value && length == positionCount) {
+            return this;
+        }
+        return create(newValue, length);
     }
 
     @Override
